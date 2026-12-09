@@ -182,7 +182,18 @@ data class AudioTrackItem(
     val localFilePath: String? = null,
     val previewUrl: String? = null,
     val coverUrl: String? = null,
-    val demoStyleIndex: Int = -1
+    val demoStyleIndex: Int = -1,
+    val sizeBytes: Long = 0L,
+    val relativePath: String = ""
+)
+
+data class CachedDeezerPreview(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val filePath: String,
+    val sizeBytes: Long,
+    val lastModifiedMs: Long
 )
 
 data class DeezerSearchTrack(

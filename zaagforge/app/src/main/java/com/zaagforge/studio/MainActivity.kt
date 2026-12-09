@@ -1,6 +1,8 @@
 package com.zaagforge.studio
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -16,7 +18,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        handleShareIntent(intent)
+        handleIncomingIntent(intent)
         setContent {
             ZaagForgeTheme {
                 ZaagForgeApp(viewModel = viewModel)
@@ -26,7 +28,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleShareIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onPause() {
@@ -34,12 +37,37 @@ class MainActivity : ComponentActivity() {
         viewModel.pauseAudio()
     }
 
-    private fun handleShareIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
-            if (!sharedText.isNullOrBlank()) {
-                viewModel.handleIncomingShareLink(sharedText)
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val type = intent.type.orEmpty().lowercase()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                if (type.startsWith("text/plain")) {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    if (!sharedText.isNullOrBlank()) {
+                        viewModel.handleIncomingShareLink(sharedText)
+                    }
+                } else if (type.startsWith("audio/")) {
+                    val streamUri = extractStreamUri(intent)
+                    if (streamUri != null) {
+                        viewModel.importSafAudio(streamUri)
+                    }
+                }
+            }
+            Intent.ACTION_VIEW -> {
+                val dataUri = intent.data
+                if (dataUri != null && (type.startsWith("audio/") || type.isEmpty())) {
+                    viewModel.importSafAudio(dataUri)
+                }
             }
         }
     }
+
+    @Suppress("DEPRECATION")
+    private fun extractStreamUri(intent: Intent): Uri? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
 }

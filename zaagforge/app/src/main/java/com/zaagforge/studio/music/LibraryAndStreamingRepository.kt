@@ -1,9 +1,10 @@
 package com.zaagforge.studio.music
 
+import android.content.ContentUris
 import android.content.Context
-import android.net.Uri
 import android.provider.MediaStore
 import com.zaagforge.studio.model.AudioTrackItem
+import com.zaagforge.studio.model.CachedDeezerPreview
 import com.zaagforge.studio.model.DeezerSearchTrack
 import com.zaagforge.studio.model.ParsedStreamingLink
 import com.zaagforge.studio.model.ResolvedStreamingTrack
@@ -12,6 +13,7 @@ import com.zaagforge.studio.model.TrackSourceType
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -19,13 +21,15 @@ import java.text.Normalizer
 
 /**
  * Unified local audio library + hybrid streaming bridge:
- * - Local MediaStore.Audio scanner (MP3, WAV, FLAC, M4A, OGG)
+ * - Local MediaStore.Audio scanner (MP3, WAV, FLAC, M4A, OGG) with subfolder & size metadata
  * - 2 Built-in C++20 Demo Tracks (instant zero-setup remix testing)
- * - Deezer Public API search & official 30s MP3 preview downloader (no API key required)
+ * - Deezer Public API search & official 30s MP3 preview cache manager (list / replay / delete / clear)
  * - Spotify / SoundCloud / Deezer share-link parser & public oEmbed resolver with automatic
  *   local MP3 matching + 1-tap Deezer 30s preview fallback.
  */
 object LibraryAndStreamingRepository {
+
+    private const val PREVIEW_CACHE_SUBDIR = "deezer_previews"
 
     val builtInDemos: List<AudioTrackItem> = listOf(
         AudioTrackItem(
@@ -52,32 +56,40 @@ object LibraryAndStreamingRepository {
         val projection = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.DISPLAY_NAME,
             MediaStore.Audio.Media.ARTIST,
             MediaStore.Audio.Media.DURATION,
-            MediaStore.Audio.Media.MIME_TYPE,
+            MediaStore.Audio.Media.SIZE,
             MediaStore.Audio.Media.RELATIVE_PATH
         )
-        val selection = "${MediaStore.Audio.Media.DURATION} >= ?"
-        val selectionArgs = arrayOf("10000")
+        val selection = "${MediaStore.Audio.Media.SIZE} > 4096 AND ${MediaStore.Audio.Media.IS_PENDING} = 0 " +
+            "AND (${MediaStore.Audio.Media.DURATION} >= 3000 OR ${MediaStore.Audio.Media.DURATION} IS NULL OR ${MediaStore.Audio.Media.DURATION} = 0)"
         val sortOrder = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
 
         runCatching {
-            context.contentResolver.query(collection, projection, selection, selectionArgs, sortOrder)?.use { c ->
+            context.contentResolver.query(collection, projection, selection, null, sortOrder)?.use { c ->
                 val idCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
                 val titleCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                val nameCol = c.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
                 val artistCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
                 val durCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                val sizeCol = c.getColumnIndex(MediaStore.Audio.Media.SIZE)
                 val relCol = c.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
 
                 while (c.moveToNext() && result.size < 250) {
                     val rel = if (relCol >= 0) c.getString(relCol).orEmpty() else ""
                     if (rel.contains("ZaagForge", ignoreCase = true)) continue
                     val id = c.getLong(idCol)
-                    val title = c.getString(titleCol)?.takeIf { it.isNotBlank() } ?: "Audio #$id"
+                    val displayName = if (nameCol >= 0) c.getString(nameCol).orEmpty() else ""
+                    val rawTitle = c.getString(titleCol).orEmpty()
+                    val title = rawTitle.takeIf { it.isNotBlank() && it != "<unknown>" }
+                        ?: displayName.substringBeforeLast('.').takeIf { it.isNotBlank() }
+                        ?: "Audio #$id"
                     val rawArtist = c.getString(artistCol).orEmpty()
                     val artist = if (rawArtist.isBlank() || rawArtist == "<unknown>") "Artiste local" else rawArtist
-                    val dur = c.getLong(durCol)
-                    val uri = Uri.withAppendedPath(collection, id.toString())
+                    val dur = c.getLong(durCol).coerceAtLeast(0L)
+                    val size = if (sizeCol >= 0) c.getLong(sizeCol).coerceAtLeast(0L) else 0L
+                    val uri = ContentUris.withAppendedId(collection, id)
                     result.add(
                         AudioTrackItem(
                             id = "local_$id",
@@ -85,7 +97,9 @@ object LibraryAndStreamingRepository {
                             artist = artist,
                             durationMs = dur,
                             sourceType = TrackSourceType.LOCAL_MEDIASTORE,
-                            uriString = uri.toString()
+                            uriString = uri.toString(),
+                            sizeBytes = size,
+                            relativePath = rel
                         )
                     )
                 }
@@ -98,7 +112,7 @@ object LibraryAndStreamingRepository {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
         val encoded = URLEncoder.encode(trimmed, "UTF-8")
-        val jsonStr = httpGet("https://api.deezer.com/search?q=$encoded&limit=$limit") ?: return emptyList()
+        val jsonStr = httpGetOrThrow("https://api.deezer.com/search?q=$encoded&limit=$limit")
         val root = JSONObject(jsonStr)
         val data = root.optJSONArray("data") ?: return emptyList()
         val out = ArrayList<DeezerSearchTrack>(data.length())
@@ -123,26 +137,113 @@ object LibraryAndStreamingRepository {
         return out
     }
 
-    fun downloadPreviewToCache(context: Context, previewUrl: String, trackId: Long): File {
-        val cacheDir = File(context.cacheDir, "deezer_previews").apply { mkdirs() }
+    fun downloadPreviewToCache(
+        context: Context,
+        previewUrl: String,
+        trackId: Long,
+        title: String = "",
+        artist: String = ""
+    ): File {
+        val cacheDir = File(context.cacheDir, PREVIEW_CACHE_SUBDIR).apply { mkdirs() }
         val target = File(cacheDir, "dz_$trackId.mp3")
+        val temp = File(cacheDir, "dz_${trackId}_${System.currentTimeMillis()}.tmp")
         val conn = (URL(previewUrl).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10_000
             readTimeout = 15_000
             instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "ZaagForge/1.0")
+            setRequestProperty("User-Agent", "ZaagForge/4.1")
         }
         try {
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("Téléchargement aperçu Deezer échoué (HTTP ${conn.responseCode}).")
             }
             conn.inputStream.use { inp ->
-                FileOutputStream(target).use { out -> inp.copyTo(out) }
+                FileOutputStream(temp).use { out -> inp.copyTo(out) }
             }
+            if (temp.length() <= 1024L) {
+                throw IllegalStateException("Aperçu Deezer vide ou incomplet.")
+            }
+            if (target.exists()) target.delete()
+            if (!temp.renameTo(target)) {
+                temp.copyTo(target, overwrite = true)
+                temp.delete()
+            }
+            if (title.isNotBlank() || artist.isNotBlank()) {
+                val metaFile = File(cacheDir, "dz_$trackId.json")
+                runCatching {
+                    val obj = JSONObject()
+                    obj.put("id", trackId.toString())
+                    obj.put("title", title.trim().ifBlank { "Aperçu Deezer #$trackId" })
+                    obj.put("artist", artist.trim().ifBlank { "Deezer" })
+                    metaFile.writeText(obj.toString())
+                }
+            }
+        } catch (t: Throwable) {
+            runCatching { temp.delete() }
+            throw t
         } finally {
             conn.disconnect()
         }
         return target
+    }
+
+    fun listCachedDeezerPreviews(context: Context): List<CachedDeezerPreview> {
+        val cacheDir = File(context.cacheDir, PREVIEW_CACHE_SUBDIR)
+        if (!cacheDir.exists() || !cacheDir.isDirectory) return emptyList()
+        return cacheDir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".mp3", ignoreCase = true) && it.length() > 1024L }
+            ?.sortedByDescending { it.lastModified() }
+            ?.map { mp3 ->
+                val baseId = mp3.nameWithoutExtension
+                val metaFile = File(cacheDir, "$baseId.json")
+                val (title, artist) = parseCachedPreviewMeta(
+                    jsonRaw = runCatching { if (metaFile.exists()) metaFile.readText() else null }.getOrNull(),
+                    fallbackBaseName = baseId
+                )
+                CachedDeezerPreview(
+                    id = baseId,
+                    title = title,
+                    artist = artist,
+                    filePath = mp3.absolutePath,
+                    sizeBytes = mp3.length(),
+                    lastModifiedMs = mp3.lastModified()
+                )
+            }
+            ?: emptyList()
+    }
+
+    fun deleteCachedDeezerPreview(filePath: String): Boolean {
+        val mp3 = File(filePath)
+        val meta = File(mp3.parentFile, "${mp3.nameWithoutExtension}.json")
+        runCatching { if (meta.exists()) meta.delete() }
+        return !mp3.exists() || mp3.delete()
+    }
+
+    fun clearAllCachedDeezerPreviews(context: Context): Int {
+        val cacheDir = File(context.cacheDir, PREVIEW_CACHE_SUBDIR)
+        if (!cacheDir.exists() || !cacheDir.isDirectory) return 0
+        var deletedMp3s = 0
+        cacheDir.listFiles()?.forEach { f ->
+            if (f.isFile) {
+                val isMp3 = f.name.endsWith(".mp3", ignoreCase = true)
+                if (f.delete() && isMp3) deletedMp3s++
+            }
+        }
+        return deletedMp3s
+    }
+
+    internal fun parseCachedPreviewMeta(jsonRaw: String?, fallbackBaseName: String): Pair<String, String> {
+        if (!jsonRaw.isNullOrBlank()) {
+            val parsed = runCatching {
+                val obj = JSONObject(jsonRaw)
+                val t = obj.optString("title", "").trim()
+                val a = obj.optString("artist", "").trim()
+                if (t.isNotBlank()) t to a.ifBlank { "Deezer" } else null
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        val cleanId = fallbackBaseName.removePrefix("dz_")
+        return "Aperçu Deezer #$cleanId" to "Deezer (cache 30 s)"
     }
 
     /** Pure-Kotlin testable URL extractor & provider classifier for Spotify / SoundCloud / Deezer links. */
@@ -256,7 +357,9 @@ object LibraryAndStreamingRepository {
         if (title.isBlank()) return null
 
         val localMatch = findBestLocalMatch(title, artist, localTracks)
-        val deezerFallback = deezerDirect ?: searchDeezer("$title $artist".trim(), limit = 3).firstOrNull()
+        val deezerFallback = deezerDirect ?: runCatching {
+            searchDeezer("$title $artist".trim(), limit = 3).firstOrNull()
+        }.getOrNull()
 
         return ResolvedStreamingTrack(
             provider = parsed.provider,
@@ -281,24 +384,24 @@ object LibraryAndStreamingRepository {
 
     private val STOP_WORDS = setOf("feat", "ft", "official", "video", "audio", "remix", "edit", "radio", "the", "and")
 
-    private fun httpGet(urlStr: String): String? {
+    private fun httpGetOrThrow(urlStr: String): String {
         var conn: HttpURLConnection? = null
-        return try {
+        try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8_000
                 readTimeout = 10_000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "ZaagForge/1.0")
+                setRequestProperty("User-Agent", "ZaagForge/4.1")
             }
-            if (conn.responseCode in 200..299) {
-                conn.inputStream.bufferedReader().use { it.readText() }
-            } else {
-                null
+            val code = conn.responseCode
+            if (code in 200..299) {
+                return conn.inputStream.bufferedReader().use { it.readText() }
             }
-        } catch (_: Throwable) {
-            null
+            throw IOException("HTTP $code")
         } finally {
             conn?.disconnect()
         }
     }
+
+    private fun httpGet(urlStr: String): String? = runCatching { httpGetOrThrow(urlStr) }.getOrNull()
 }

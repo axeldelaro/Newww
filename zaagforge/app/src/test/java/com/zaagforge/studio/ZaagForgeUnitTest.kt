@@ -271,4 +271,48 @@ class ZaagForgeUnitTest {
         assertEquals(44100 * 2, dst44k.size)
         assertEquals(0.5f, dst44k[100], 0.001f)
     }
+
+    @Test
+    fun cachedDeezerPreview_deleteRemovesMp3AndCompanionJsonCleanly() {
+        val dir = java.io.File(System.getProperty("java.io.tmpdir"), "zaagforge_test_cache_${System.nanoTime()}")
+        dir.mkdirs()
+        try {
+            val mp3 = java.io.File(dir, "dz_987654.mp3").apply { writeBytes(ByteArray(2048) { 1 }) }
+            val meta = java.io.File(dir, "dz_987654.json").apply {
+                writeText("""{"id":"987654","title":"Kalinka","artist":"Darktek"}""")
+            }
+            assertTrue(mp3.exists())
+            assertTrue(meta.exists())
+
+            val deleted = LibraryAndStreamingRepository.deleteCachedDeezerPreview(mp3.absolutePath)
+            assertTrue(deleted)
+            assertTrue("MP3 should be deleted", !mp3.exists())
+            assertTrue("Metadata JSON should be deleted alongside MP3", !meta.exists())
+
+            // Deleting again should remain idempotent and return true
+            assertTrue(LibraryAndStreamingRepository.deleteCachedDeezerPreview(mp3.absolutePath))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cachedPreviewMetaParser_handlesMissingOrCorruptJsonGracefully() {
+        val (fallbackTitle, fallbackArtist) = LibraryAndStreamingRepository.parseCachedPreviewMeta(null, "dz_3135556")
+        assertEquals("Aperçu Deezer #3135556", fallbackTitle)
+        assertTrue(fallbackArtist.contains("Deezer"))
+
+        val (corruptTitle, _) = LibraryAndStreamingRepository.parseCachedPreviewMeta("{bad json", "dz_42")
+        assertEquals("Aperçu Deezer #42", corruptTitle)
+    }
+
+    @Test
+    fun exportFileNameSanitizer_cleansSpecialCharsAndCapsLength() {
+        assertEquals("ZaagForge_Remix", AudioExporter.sanitizeFileName("   ///@@@   "))
+        val safe = AudioExporter.sanitizeFileName("Mon Son (Été 2026) / Darktek #1!!!")
+        assertTrue(safe.isNotBlank())
+        assertTrue(safe.length <= 54)
+        assertTrue(!safe.contains("/"))
+        assertTrue(!safe.contains(" "))
+    }
 }

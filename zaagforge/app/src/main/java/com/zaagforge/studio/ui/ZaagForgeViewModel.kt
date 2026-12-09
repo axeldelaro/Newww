@@ -1,15 +1,18 @@
 package com.zaagforge.studio.ui
 
 import android.app.Application
+import android.content.IntentSender
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.zaagforge.studio.audio.AudioDecoder
 import com.zaagforge.studio.audio.AudioExporter
+import com.zaagforge.studio.audio.MediaDeleteResult
 import com.zaagforge.studio.audio.RemixPlayer
 import com.zaagforge.studio.dsp.NativeDspBridge
 import com.zaagforge.studio.model.AudioTrackItem
+import com.zaagforge.studio.model.CachedDeezerPreview
 import com.zaagforge.studio.model.CustomPresetStore
 import com.zaagforge.studio.model.DeezerSearchTrack
 import com.zaagforge.studio.model.ExportFormat
@@ -47,6 +50,12 @@ enum class StudioTab(val label: String) {
     EXPORTS("EXPORTS")
 }
 
+data class PendingDeleteConsent(
+    val intentSender: IntentSender,
+    val uris: List<String>,
+    val displayLabel: String
+)
+
 data class ZaagForgeUiState(
     val activeTab: StudioTab = StudioTab.STUDIO,
     val loadedTrack: AudioTrackItem? = null,
@@ -71,13 +80,15 @@ data class ZaagForgeUiState(
     val showProTweaks: Boolean = false,
     // Library & Streaming
     val localTracks: List<AudioTrackItem> = emptyList(),
+    val cachedPreviews: List<CachedDeezerPreview> = emptyList(),
     val deezerQuery: String = "",
     val deezerResults: List<DeezerSearchTrack> = emptyList(),
     val isSearchingDeezer: Boolean = false,
     val resolvedLink: ResolvedStreamingTrack? = null,
-    // Exports
+    // Exports & Deletion Consent
     val exportedRemixes: List<ExportedRemix> = emptyList(),
-    val lastExportNotice: String? = null
+    val lastExportNotice: String? = null,
+    val pendingDeleteConsent: PendingDeleteConsent? = null
 )
 
 class ZaagForgeViewModel(application: Application) : AndroidViewModel(application) {
@@ -92,7 +103,7 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
     private var hasOriginalLoaded: Boolean = false
     private var currentRemixFrames: Int = 0
 
-    // Single-flight job serialization prevents concurrent renders from piling up on gSession.mutex!
+    // Single-flight job serialization prevents concurrent renders/exports from piling up on gSession.mutex!
     private var activeWorkJob: Job? = null
     private var workGeneration: Long = 0L
 
@@ -100,9 +111,15 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
     val uiState: StateFlow<ZaagForgeUiState> = _uiState.asStateFlow()
 
     init {
+        viewModelScope.launch {
+            player.isAuditioning.collect { active ->
+                if (!active && _uiState.value.auditioningKick != null) {
+                    _uiState.update { it.copy(auditioningKick = null) }
+                }
+            }
+        }
         loadCustomPresets()
-        refreshExports()
-        refreshLocalLibrary()
+        refreshAllLibraries()
         loadTrack(LibraryAndStreamingRepository.builtInDemos.first(), autoRemixImmediately = true)
     }
 
@@ -116,7 +133,14 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
     fun selectTab(tab: StudioTab) {
         if (_uiState.value.isBusy) return
         _uiState.update { it.copy(activeTab = tab) }
-        if (tab == StudioTab.EXPORTS) refreshExports()
+        when (tab) {
+            StudioTab.EXPORTS -> refreshExports()
+            StudioTab.LIBRARY -> {
+                refreshLocalLibrary()
+                refreshCachedPreviews()
+            }
+            StudioTab.STUDIO -> Unit
+        }
     }
 
     fun selectGenreFilter(theme: RemixGenreTheme?) {
@@ -134,7 +158,7 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 busyMessage = "",
                 busyProgress = 0f,
                 canCancelBusy = false,
-                statusBanner = "Rendu annulé."
+                statusBanner = "Opération annulée."
             )
         }
     }
@@ -157,19 +181,38 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
     fun deleteCustomPreset(presetId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val updated = CustomPresetStore.deletePreset(appContext, presetId)
-            _uiState.update {
-                it.copy(
+            _uiState.update { state ->
+                val nextSelected = if (state.selectedPreset.id == presetId) {
+                    StudioPresets.all.first()
+                } else {
+                    state.selectedPreset
+                }
+                state.copy(
                     customPresets = updated,
+                    selectedPreset = nextSelected,
                     statusBanner = "Preset perso supprimé."
                 )
             }
         }
     }
 
+    fun refreshAllLibraries() {
+        refreshLocalLibrary()
+        refreshCachedPreviews()
+        refreshExports()
+    }
+
     fun refreshLocalLibrary() {
         viewModelScope.launch(Dispatchers.IO) {
             val locals = LibraryAndStreamingRepository.scanLocalAudioTracks(appContext)
             _uiState.update { it.copy(localTracks = locals) }
+        }
+    }
+
+    fun refreshCachedPreviews() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cached = LibraryAndStreamingRepository.listCachedDeezerPreviews(appContext)
+            _uiState.update { it.copy(cachedPreviews = cached) }
         }
     }
 
@@ -182,6 +225,10 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun clearBanners() {
         _uiState.update { it.copy(errorBanner = null, statusBanner = null, lastExportNotice = null) }
+    }
+
+    fun reportError(message: String) {
+        _uiState.update { it.copy(errorBanner = message) }
     }
 
     fun dismissResolvedLink() {
@@ -224,22 +271,22 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun placeDrop1AtPlayhead() {
+        val dur = _uiState.value.analysis?.durationSec ?: return
         val frac = player.progress.value.coerceIn(0.04f, 0.88f)
         updateParams {
             it.copy(customDrop1Frac = frac, drop1BarNudge = 0)
         }
-        val dur = _uiState.value.analysis?.durationSec ?: 0f
         _uiState.update {
             it.copy(statusBanner = "DROP 1 calé sur ${formatTimeSec(frac * dur)} · clique RE-CALCULER pour appliquer")
         }
     }
 
     fun placeDrop2AtPlayhead() {
+        val dur = _uiState.value.analysis?.durationSec ?: return
         val frac = player.progress.value.coerceIn(0.12f, 0.95f)
         updateParams {
             it.copy(customDrop2Frac = frac, drop2BarNudge = 0)
         }
-        val dur = _uiState.value.analysis?.durationSec ?: 0f
         _uiState.update {
             it.copy(statusBanner = "DROP 2 calé sur ${formatTimeSec(frac * dur)} · clique RE-CALCULER pour appliquer")
         }
@@ -303,7 +350,30 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun loadTrack(item: AudioTrackItem, autoRemixImmediately: Boolean = true) {
+    fun loadCachedPreviewTrack(preview: CachedDeezerPreview) {
+        val file = File(preview.filePath)
+        if (!file.exists() || file.length() <= 1024L) {
+            refreshCachedPreviews()
+            _uiState.update { it.copy(errorBanner = "Cet aperçu n'est plus disponible dans le cache.") }
+            return
+        }
+        val item = AudioTrackItem(
+            id = preview.id,
+            title = "${preview.title} (Aperçu 30s)",
+            artist = preview.artist,
+            durationMs = 30_000L,
+            sourceType = TrackSourceType.DEEZER_PREVIEW,
+            localFilePath = preview.filePath,
+            sizeBytes = preview.sizeBytes
+        )
+        loadTrack(item, autoRemixImmediately = true)
+    }
+
+    fun loadTrack(
+        item: AudioTrackItem,
+        autoRemixImmediately: Boolean = true,
+        autoPlayAfterLoad: Boolean = false
+    ) {
         // Cancel any in-flight decode/render immediately so work never piles up!
         val prevJob = activeWorkJob
         val gen = ++workGeneration
@@ -318,6 +388,7 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update {
                 it.copy(
                     activeTab = StudioTab.STUDIO,
+                    auditioningKick = null,
                     isBusy = true,
                     busyMessage = "Décodage rapide & détection refrain / BPM…",
                     busyProgress = 0.02f,
@@ -331,7 +402,7 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 val analysis = withContext(Dispatchers.IO) {
                     val onProg: (Int) -> Unit = { pct ->
                         if (gen == workGeneration) {
-                            val stage = if (pct < 78) "Décodage MP3 haute vitesse ($pct %)…" else "Analyse BPM, Clé & Refrains ($pct %)…"
+                            val stage = if (pct < 78) "Décodage audio haute vitesse ($pct %)…" else "Analyse BPM, Clé & Refrains ($pct %)…"
                             _uiState.update { s ->
                                 s.copy(busyProgress = (pct / 100f).coerceIn(0.02f, 0.99f), busyMessage = stage)
                             }
@@ -372,6 +443,12 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 )
 
                 val decodeSec = (System.nanoTime() - decodeStartNs) / 1_000_000_000.0
+                val readyBanner = if (autoPlayAfterLoad && !autoRemixImmediately) {
+                    "Lecture directe : ${item.title} · ${analysis.bpm.roundToInt()} BPM · Clé ${analysis.keyName}"
+                } else {
+                    "Analysé en ${String.format(Locale.US, "%.2fs", decodeSec)} · ${analysis.bpm.roundToInt()} BPM · Clé ${analysis.keyName} · Refrain 1 @ ${formatTimeSec(analysis.chorus1Sec)}"
+                }
+
                 _uiState.update {
                     it.copy(
                         loadedTrack = item.copy(durationMs = (analysis.durationSec * 1000f).toLong()),
@@ -385,12 +462,14 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
                         busyProgress = if (autoRemixImmediately) 0.05f else 0f,
                         busyMessage = if (autoRemixImmediately) "Lancement du moteur Multi-Cœurs C++20…" else "",
                         canCancelBusy = autoRemixImmediately,
-                        statusBanner = "Analysé en ${String.format(Locale.US, "%.2fs", decodeSec)} · ${analysis.bpm.roundToInt()} BPM · Clé ${analysis.keyName} · Refrain 1 @ ${formatTimeSec(analysis.chorus1Sec)}"
+                        statusBanner = readyBanner
                     )
                 }
 
                 if (autoRemixImmediately) {
                     runRemixInline(gen, analysis, cleanParams, _uiState.value.selectedPreset.name)
+                } else if (autoPlayAfterLoad && hasOriginalLoaded) {
+                    player.play()
                 }
             } catch (_: CancellationException) {
                 if (gen == workGeneration) {
@@ -441,6 +520,7 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
         player.pause()
         _uiState.update {
             it.copy(
+                auditioningKick = null,
                 isBusy = true,
                 busyMessage = "Mixage Multi-Cœurs ($presetName · ${params.targetBpm.roundToInt()} BPM)…",
                 busyProgress = 0.04f,
@@ -449,7 +529,6 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
 
-        // Poll lock-free native progress atomics every 60 ms for silky smooth live progress bar!
         val progressPoller = viewModelScope.launch {
             while (isActive && gen == workGeneration) {
                 delay(60L)
@@ -509,7 +588,6 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
             }
         } finally {
             progressPoller.cancel()
-            // Guaranteed safety net: NEVER leave the loading overlay stuck!
             if (gen == workGeneration && _uiState.value.isBusy) {
                 _uiState.update {
                     it.copy(isBusy = false, busyMessage = "", busyProgress = 0f, canCancelBusy = false)
@@ -520,13 +598,19 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun auditionKick(kick: KickType) {
         if (_uiState.value.isBusy) return
+        if (_uiState.value.auditioningKick == kick && player.isAuditioning.value) {
+            player.stopAudition()
+            _uiState.update { it.copy(auditioningKick = null) }
+            return
+        }
+        player.pause()
         val analysis = _uiState.value.analysis
         val params = _uiState.value.params
         val rootHz = analysis?.rootHz ?: 48.99f
         _uiState.update { it.copy(auditioningKick = kick) }
         viewModelScope.launch(Dispatchers.Default) {
-            runCatching {
-                val loop = NativeDspBridge.synthesizeKickPreview(
+            val result = runCatching {
+                NativeDspBridge.synthesizeKickPreview(
                     kickType = kick,
                     rootHz = rootHz,
                     bpm = params.targetBpm,
@@ -534,12 +618,19 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     aggression = params.zaagAggression,
                     bassSaturation = params.bassSaturation
                 )
-                player.playAuditionLoop(loop)
+            }.getOrNull()
+            if (result != null && result.isNotEmpty()) {
+                player.playAuditionLoop(result)
+            } else {
+                _uiState.update { it.copy(auditioningKick = null) }
             }
         }
     }
 
-    fun togglePlayPause() = player.togglePlayPause()
+    fun togglePlayPause() {
+        _uiState.update { it.copy(auditioningKick = null) }
+        player.togglePlayPause()
+    }
 
     fun toggleAbSource() {
         player.toggleAbSource()
@@ -556,6 +647,8 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
     fun seekToFraction(frac: Float) = player.seekToFraction(frac)
 
     fun jumpToSection(marker: SectionMarker) {
+        if (!hasOriginalLoaded) return
+        _uiState.update { it.copy(auditioningKick = null) }
         player.seekToFraction(marker.startFrac)
         if (!player.isPlaying.value) {
             player.play()
@@ -574,14 +667,22 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
         val bpmInt = remix.effectiveTargetBpm.roundToInt()
         val baseName = "${track.title}_${preset.shortCode}_${bpmInt}BPM"
 
-        viewModelScope.launch {
+        val prevJob = activeWorkJob
+        val gen = ++workGeneration
+        prevJob?.cancel()
+
+        activeWorkJob = viewModelScope.launch {
+            prevJob?.join()
+            if (gen != workGeneration) return@launch
+
             _uiState.update {
                 it.copy(
                     isBusy = true,
                     busyMessage = "Export streaming ${format.badge} vers Music/ZaagForge/…",
-                    busyProgress = 0.5f,
+                    busyProgress = 0.04f,
                     canCancelBusy = false,
-                    errorBanner = null
+                    errorBanner = null,
+                    lastExportNotice = null
                 )
             }
             try {
@@ -591,7 +692,19 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
                         totalRemixFrames = currentRemixFrames,
                         sampleRate = AudioDecoder.TARGET_SAMPLE_RATE,
                         baseName = baseName,
-                        format = format
+                        format = format,
+                        onProgressPct = { pct ->
+                            if (gen == workGeneration) {
+                                _uiState.update { s ->
+                                    if (s.isBusy) {
+                                        s.copy(
+                                            busyProgress = (pct / 100f).coerceIn(0.04f, 0.99f),
+                                            busyMessage = "Export ${format.badge} ($pct %)…"
+                                        )
+                                    } else s
+                                }
+                            }
+                        }
                     )
                 }
                 refreshExports()
@@ -604,13 +717,15 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 }
             } catch (t: Throwable) {
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        busyProgress = 0f,
-                        errorBanner = "Échec export : ${t.message}"
-                    )
+                if (gen == workGeneration) {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            busyMessage = "",
+                            busyProgress = 0f,
+                            errorBanner = "Échec export : ${t.message}"
+                        )
+                    }
                 }
             }
         }
@@ -623,10 +738,201 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
             artist = "Export ZAAGFORGE",
             durationMs = 0L,
             sourceType = TrackSourceType.LOCAL_MEDIASTORE,
-            uriString = exported.uriString
+            uriString = exported.uriString,
+            sizeBytes = exported.sizeBytes
         )
-        loadTrack(item, autoRemixImmediately = false)
+        loadTrack(item, autoRemixImmediately = false, autoPlayAfterLoad = true)
     }
+
+    // ==================== COMPLETE TRACK / EXPORT / CACHE DELETION ====================
+
+    fun deleteExportedRemix(exported: ExportedRemix) {
+        if (_uiState.value.isBusy) return
+        viewModelScope.launch {
+            val uri = Uri.parse(exported.uriString)
+            val result = withContext(Dispatchers.IO) {
+                AudioExporter.deleteMediaUri(appContext, uri)
+            }
+            handleMediaDeleteResult(
+                result = result,
+                targetUris = listOf(exported.uriString),
+                displayLabel = exported.displayName
+            )
+        }
+    }
+
+    fun deleteAllExportedRemixes() {
+        if (_uiState.value.isBusy) return
+        val exports = _uiState.value.exportedRemixes
+        if (exports.isEmpty()) return
+        viewModelScope.launch {
+            val uris = exports.map { Uri.parse(it.uriString) }
+            val result = withContext(Dispatchers.IO) {
+                AudioExporter.deleteMultipleMediaUris(appContext, uris)
+            }
+            handleMediaDeleteResult(
+                result = result,
+                targetUris = exports.map { it.uriString },
+                displayLabel = "${exports.size} remix exportés"
+            )
+        }
+    }
+
+    fun deleteLocalTrack(track: AudioTrackItem) {
+        if (_uiState.value.isBusy) return
+        val uriStr = track.uriString ?: run {
+            _uiState.update { it.copy(errorBanner = "Impossible de supprimer cette piste (URI introuvable).") }
+            return
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                AudioExporter.deleteMediaUri(appContext, Uri.parse(uriStr))
+            }
+            handleMediaDeleteResult(
+                result = result,
+                targetUris = listOf(uriStr),
+                displayLabel = track.title
+            )
+        }
+    }
+
+    fun deleteCachedPreview(preview: CachedDeezerPreview) {
+        if (_uiState.value.isBusy) return
+        viewModelScope.launch {
+            val deleted = withContext(Dispatchers.IO) {
+                LibraryAndStreamingRepository.deleteCachedDeezerPreview(preview.filePath)
+            }
+            if (deleted) {
+                clearLoadedTrackIfMatching(deletedUris = emptySet(), deletedPaths = setOf(preview.filePath))
+                refreshCachedPreviews()
+                _uiState.update {
+                    it.copy(
+                        errorBanner = null,
+                        lastExportNotice = "Aperçu supprimé : ${preview.title}"
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(errorBanner = "Impossible de supprimer cet aperçu du cache.") }
+            }
+        }
+    }
+
+    fun clearAllCachedPreviews() {
+        if (_uiState.value.isBusy) return
+        viewModelScope.launch {
+            val paths = _uiState.value.cachedPreviews.map { it.filePath }.toSet()
+            val count = withContext(Dispatchers.IO) {
+                LibraryAndStreamingRepository.clearAllCachedDeezerPreviews(appContext)
+            }
+            clearLoadedTrackIfMatching(deletedUris = emptySet(), deletedPaths = paths)
+            refreshCachedPreviews()
+            _uiState.update {
+                it.copy(
+                    errorBanner = null,
+                    lastExportNotice = if (count > 0) "$count aperçu(s) Deezer supprimé(s) du cache." else "Cache aperçus déjà vide."
+                )
+            }
+        }
+    }
+
+    private fun handleMediaDeleteResult(
+        result: MediaDeleteResult,
+        targetUris: List<String>,
+        displayLabel: String
+    ) {
+        when (result) {
+            is MediaDeleteResult.Deleted -> {
+                clearLoadedTrackIfMatching(deletedUris = targetUris.toSet(), deletedPaths = emptySet())
+                refreshExports()
+                refreshLocalLibrary()
+                _uiState.update {
+                    it.copy(
+                        pendingDeleteConsent = null,
+                        errorBanner = null,
+                        lastExportNotice = "Supprimé : $displayLabel"
+                    )
+                }
+            }
+            is MediaDeleteResult.RequiresUserConsent -> {
+                _uiState.update {
+                    it.copy(
+                        pendingDeleteConsent = PendingDeleteConsent(
+                            intentSender = result.intentSender,
+                            uris = targetUris,
+                            displayLabel = displayLabel
+                        )
+                    )
+                }
+            }
+            is MediaDeleteResult.Failed -> {
+                _uiState.update {
+                    it.copy(
+                        pendingDeleteConsent = null,
+                        errorBanner = result.message
+                    )
+                }
+            }
+        }
+    }
+
+    fun onDeleteConsentResult(approved: Boolean) {
+        val pending = _uiState.value.pendingDeleteConsent ?: return
+        _uiState.update { it.copy(pendingDeleteConsent = null) }
+        if (!approved) {
+            _uiState.update { it.copy(statusBanner = "Suppression annulée par l'utilisateur.") }
+            return
+        }
+        viewModelScope.launch {
+            // On Android 11+, MediaStore.createDeleteRequest already removed the files when approved;
+            // on Android 10 (RecoverableSecurityException), retry ContentResolver.delete now that permission was granted!
+            withContext(Dispatchers.IO) {
+                pending.uris.forEach { uriStr ->
+                    runCatching { appContext.contentResolver.delete(Uri.parse(uriStr), null, null) }
+                }
+            }
+            clearLoadedTrackIfMatching(deletedUris = pending.uris.toSet(), deletedPaths = emptySet())
+            refreshExports()
+            refreshLocalLibrary()
+            _uiState.update {
+                it.copy(
+                    errorBanner = null,
+                    lastExportNotice = "Supprimé : ${pending.displayLabel}"
+                )
+            }
+        }
+    }
+
+    fun dismissDeleteConsent() {
+        _uiState.update { it.copy(pendingDeleteConsent = null) }
+    }
+
+    private fun clearLoadedTrackIfMatching(deletedUris: Set<String>, deletedPaths: Set<String>) {
+        val loaded = _uiState.value.loadedTrack ?: return
+        val uriHit = loaded.uriString != null && loaded.uriString in deletedUris
+        val pathHit = loaded.localFilePath != null && loaded.localFilePath in deletedPaths
+        if (!uriHit && !pathHit) return
+
+        player.pause()
+        hasOriginalLoaded = false
+        currentRemixFrames = 0
+        player.setSessionFrameCounts(0, 0)
+        viewModelScope.launch(Dispatchers.Default) {
+            runCatching { NativeDspBridge.nativeSessionClear() }
+        }
+        _uiState.update {
+            it.copy(
+                loadedTrack = null,
+                analysis = null,
+                remixResult = null,
+                waveformPeaks = FloatArray(0),
+                sectionMarkers = emptyList(),
+                hasPendingChanges = false,
+                auditioningKick = null
+            )
+        }
+    }
+
+    // ==================== STREAMING / DEEZER / LINKS ====================
 
     fun onDeezerQueryChange(q: String) {
         _uiState.update { it.copy(deezerQuery = q) }
@@ -637,15 +943,24 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
         if (q.isEmpty()) return
         viewModelScope.launch {
             _uiState.update { it.copy(isSearchingDeezer = true, errorBanner = null) }
-            val results = withContext(Dispatchers.IO) {
-                LibraryAndStreamingRepository.searchDeezer(q, limit = 15)
-            }
-            _uiState.update {
-                it.copy(
-                    isSearchingDeezer = false,
-                    deezerResults = results,
-                    errorBanner = if (results.isEmpty()) "Aucun aperçu Deezer trouvé pour « $q »." else null
-                )
+            try {
+                val results = withContext(Dispatchers.IO) {
+                    LibraryAndStreamingRepository.searchDeezer(q, limit = 15)
+                }
+                _uiState.update {
+                    it.copy(
+                        isSearchingDeezer = false,
+                        deezerResults = results,
+                        errorBanner = if (results.isEmpty()) "Aucun aperçu Deezer trouvé pour « $q »." else null
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isSearchingDeezer = false,
+                        errorBanner = "Impossible de joindre Deezer (vérifie ta connexion) : ${t.message ?: "hors-ligne"}"
+                    )
+                }
             }
         }
     }
@@ -662,6 +977,7 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update {
                 it.copy(
                     activeTab = StudioTab.STUDIO,
+                    auditioningKick = null,
                     isBusy = true,
                     busyMessage = "Téléchargement aperçu 30 s Deezer (${track.title})…",
                     busyProgress = 0.15f,
@@ -672,9 +988,16 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
             }
             try {
                 val cachedFile = withContext(Dispatchers.IO) {
-                    LibraryAndStreamingRepository.downloadPreviewToCache(appContext, track.previewUrl, track.id)
+                    LibraryAndStreamingRepository.downloadPreviewToCache(
+                        context = appContext,
+                        previewUrl = track.previewUrl,
+                        trackId = track.id,
+                        title = track.title,
+                        artist = track.artist
+                    )
                 }
                 if (gen != workGeneration) return@launch
+                refreshCachedPreviews()
                 val item = AudioTrackItem(
                     id = "dz_${track.id}",
                     title = "${track.title} (Aperçu 30s)",
@@ -683,7 +1006,8 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
                     sourceType = TrackSourceType.DEEZER_PREVIEW,
                     localFilePath = cachedFile.absolutePath,
                     previewUrl = track.previewUrl,
-                    coverUrl = track.coverUrl
+                    coverUrl = track.coverUrl,
+                    sizeBytes = cachedFile.length()
                 )
                 loadTrack(item, autoRemixImmediately = true)
             } catch (_: CancellationException) {
@@ -708,41 +1032,69 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun handleIncomingShareLink(rawText: String) {
         if (rawText.isBlank()) return
-        viewModelScope.launch {
+        val prevJob = activeWorkJob
+        val gen = ++workGeneration
+        runCatching { NativeDspBridge.nativeSessionRequestCancel() }
+        prevJob?.cancel()
+
+        activeWorkJob = viewModelScope.launch {
+            prevJob?.join()
+            if (gen != workGeneration) return@launch
             _uiState.update {
                 it.copy(
                     isBusy = true,
                     busyMessage = "Résolution du lien Spotify / SoundCloud / Deezer…",
                     busyProgress = 0.35f,
-                    canCancelBusy = false,
+                    canCancelBusy = true,
                     errorBanner = null
                 )
             }
-            val locals = _uiState.value.localTracks.ifEmpty {
-                withContext(Dispatchers.IO) { LibraryAndStreamingRepository.scanLocalAudioTracks(appContext) }
-            }
-            val resolved = withContext(Dispatchers.IO) {
-                LibraryAndStreamingRepository.resolveStreamingLink(rawText, locals)
-            }
-            if (resolved == null) {
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        busyProgress = 0f,
-                        errorBanner = "Lien streaming non reconnu ou hors-ligne. Utilise un lien Spotify, SoundCloud ou Deezer."
-                    )
+            try {
+                val locals = _uiState.value.localTracks.ifEmpty {
+                    withContext(Dispatchers.IO) { LibraryAndStreamingRepository.scanLocalAudioTracks(appContext) }
                 }
-            } else {
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        busyProgress = 0f,
-                        localTracks = locals,
-                        resolvedLink = resolved,
-                        activeTab = StudioTab.LIBRARY
-                    )
+                val resolved = withContext(Dispatchers.IO) {
+                    LibraryAndStreamingRepository.resolveStreamingLink(rawText, locals)
+                }
+                if (gen != workGeneration) return@launch
+                if (resolved == null) {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            busyMessage = "",
+                            busyProgress = 0f,
+                            canCancelBusy = false,
+                            errorBanner = "Lien streaming non reconnu ou hors-ligne. Utilise un lien Spotify, SoundCloud ou Deezer."
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            busyMessage = "",
+                            busyProgress = 0f,
+                            canCancelBusy = false,
+                            localTracks = locals,
+                            resolvedLink = resolved,
+                            activeTab = StudioTab.LIBRARY
+                        )
+                    }
+                }
+            } catch (_: CancellationException) {
+                if (gen == workGeneration) {
+                    _uiState.update { it.copy(isBusy = false, busyMessage = "", busyProgress = 0f, canCancelBusy = false) }
+                }
+            } catch (t: Throwable) {
+                if (gen == workGeneration) {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            busyMessage = "",
+                            busyProgress = 0f,
+                            canCancelBusy = false,
+                            errorBanner = "Erreur résolution lien : ${t.message}"
+                        )
+                    }
                 }
             }
         }
@@ -750,6 +1102,7 @@ class ZaagForgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun pauseAudio() {
         player.pause()
+        _uiState.update { it.copy(auditioningKick = null) }
     }
 
     override fun onCleared() {

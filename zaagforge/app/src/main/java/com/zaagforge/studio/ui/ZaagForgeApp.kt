@@ -1,16 +1,19 @@
 package com.zaagforge.studio.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -29,11 +32,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
@@ -44,6 +50,7 @@ import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Tune
@@ -70,6 +77,8 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -84,12 +93,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.zaagforge.studio.model.AudioTrackItem
+import com.zaagforge.studio.model.CachedDeezerPreview
 import com.zaagforge.studio.model.DeezerSearchTrack
 import com.zaagforge.studio.model.DropAlignmentMode
 import com.zaagforge.studio.model.ExportFormat
@@ -128,8 +142,9 @@ fun ZaagForgeApp(viewModel: ZaagForgeViewModel) {
     val isRemixActive by viewModel.isRemixActive.collectAsStateWithLifecycle()
     val meter by viewModel.meterReading.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Dynamic Studio LED Accent matches active RemixGenreTheme (Techno Cyan / Hard Techno Orange / Frenchcore Green / Gabber Crimson / Uptempo Red)
+    // Dynamic Studio LED Accent matches active RemixGenreTheme
     val themeAccent = Color(state.params.genreTheme.accentHex)
     val themeDimBg = Color(state.params.genreTheme.dimBgHex)
 
@@ -157,8 +172,43 @@ fun ZaagForgeApp(viewModel: ZaagForgeViewModel) {
         if (granted) viewModel.refreshLocalLibrary()
     }
 
+    // Android 10-15 Scoped Storage system delete confirmation launcher (MediaStore.createDeleteRequest)
+    val deleteConsentLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onDeleteConsentResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(state.pendingDeleteConsent) {
+        val pending = state.pendingDeleteConsent ?: return@LaunchedEffect
+        runCatching {
+            deleteConsentLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+        }.onFailure { err ->
+            viewModel.dismissDeleteConsent()
+            viewModel.reportError("Impossible d'ouvrir la confirmation système de suppression : ${err.message}")
+        }
+    }
+
+    // Re-check audio permission & refresh libraries whenever returning to the app
+    DisposableEffect(lifecycleOwner, readPerm) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasAudioPermission = ContextCompat.checkSelfPermission(context, readPerm) == PackageManager.PERMISSION_GRANTED
+                viewModel.refreshAllLibraries()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     var showLinkDialog by remember { mutableStateOf(false) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
+    var pendingDeleteExport by remember { mutableStateOf<ExportedRemix?>(null) }
+    var confirmDeleteAllExports by remember { mutableStateOf(false) }
+    var pendingDeleteLocalTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
+    var pendingDeletePreview by remember { mutableStateOf<CachedDeezerPreview?>(null) }
+    var confirmClearCache by remember { mutableStateOf(false) }
+    var pendingDeletePreset by remember { mutableStateOf<RemixPreset?>(null) }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
@@ -192,71 +242,110 @@ fun ZaagForgeApp(viewModel: ZaagForgeViewModel) {
                 }
             }
         ) { innerPadding ->
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
                     .background(RackObsidian)
             ) {
-                when (state.activeTab) {
-                    StudioTab.STUDIO -> StudioScreen(
-                        state = state,
-                        themeAccent = themeAccent,
-                        themeDimBg = themeDimBg,
-                        isPlaying = isPlaying,
-                        progress = progress,
-                        isRemixActive = isRemixActive,
-                        meter = meter,
-                        onImportMp3 = { audioPicker.launch(arrayOf("audio/*")) },
-                        onOpenLinkDialog = { showLinkDialog = true },
-                        onOpenSavePresetDialog = { showSavePresetDialog = true },
-                        onSelectGenreFilter = { viewModel.selectGenreFilter(it) },
-                        onSelectPreset = { viewModel.selectPreset(it, renderNow = true) },
-                        onDeleteCustomPreset = { viewModel.deleteCustomPreset(it) },
-                        onRenderRemix = { viewModel.renderCurrentRemix() },
-                        onTogglePlay = { viewModel.togglePlayPause() },
-                        onToggleAb = { viewModel.toggleAbSource() },
-                        onSeek = { viewModel.seekToFraction(it) },
-                        onJumpSection = { viewModel.jumpToSection(it) },
-                        onAuditionKick = { viewModel.auditionKick(it) },
-                        onToggleCutControls = { viewModel.toggleCutControls() },
-                        onToggleMixControls = { viewModel.toggleMixControls() },
-                        onToggleProTweaks = { viewModel.toggleProTweaks() },
-                        onPlaceDrop1Here = { viewModel.placeDrop1AtPlayhead() },
-                        onPlaceDrop2Here = { viewModel.placeDrop2AtPlayhead() },
-                        onResetTimingAuto = { viewModel.resetTimingToAuto() },
-                        onScaleSourceBpm = { viewModel.scaleDetectedSourceBpm(it) },
-                        onUpdateParams = { viewModel.updateParams(it) },
-                        onExport = { viewModel.exportCurrentRemix(it) }
-                    )
-
-                    StudioTab.LIBRARY -> LibraryScreen(
-                        state = state,
-                        themeAccent = themeAccent,
-                        hasAudioPermission = hasAudioPermission,
-                        onRequestPermission = { permLauncher.launch(readPerm) },
-                        onImportSaf = { audioPicker.launch(arrayOf("audio/*")) },
-                        onOpenLinkDialog = { showLinkDialog = true },
-                        onSelectTrack = { viewModel.loadTrack(it, autoRemixImmediately = true) },
-                        onDeezerQueryChange = { viewModel.onDeezerQueryChange(it) },
-                        onSearchDeezer = { viewModel.searchDeezerNow() },
-                        onSelectDeezerTrack = { viewModel.loadDeezerPreviewTrack(it) },
-                        onDismissResolved = { viewModel.dismissResolvedLink() }
-                    )
-
-                    StudioTab.EXPORTS -> ExportsScreen(
-                        exports = state.exportedRemixes,
-                        onRefresh = { viewModel.refreshExports() },
-                        onPlayExport = { viewModel.playExportedFile(it) },
-                        onShareExport = { exp ->
-                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                type = exp.format.mimeType
-                                putExtra(Intent.EXTRA_STREAM, Uri.parse(exp.uriString))
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(Intent.createChooser(intent, "Partager ${exp.displayName}"))
+                // Unified dismissible feedback banners visible across ALL tabs (STUDIO, BIBLIO, EXPORTS)
+                val showNonStudioStatus = state.activeTab != StudioTab.STUDIO && state.statusBanner != null
+                if (state.errorBanner != null || state.lastExportNotice != null || showNonStudioStatus) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        state.errorBanner?.let { err ->
+                            BannerCard(text = err, accent = HazardRed, onDismiss = { viewModel.clearBanners() })
                         }
-                    )
+                        state.lastExportNotice?.let { notice ->
+                            BannerCard(text = notice, accent = MeterGreen, onDismiss = { viewModel.clearBanners() })
+                        }
+                        if (showNonStudioStatus) {
+                            state.statusBanner?.let { st ->
+                                BannerCard(text = st, accent = PeakAmber, onDismiss = { viewModel.clearBanners() })
+                            }
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    when (state.activeTab) {
+                        StudioTab.STUDIO -> StudioScreen(
+                            state = state,
+                            themeAccent = themeAccent,
+                            themeDimBg = themeDimBg,
+                            isPlaying = isPlaying,
+                            progress = progress,
+                            isRemixActive = isRemixActive,
+                            meter = meter,
+                            onImportMp3 = { audioPicker.launch(arrayOf("audio/*")) },
+                            onOpenLinkDialog = { showLinkDialog = true },
+                            onOpenSavePresetDialog = { showSavePresetDialog = true },
+                            onSelectGenreFilter = { viewModel.selectGenreFilter(it) },
+                            onSelectPreset = { viewModel.selectPreset(it, renderNow = true) },
+                            onRequestDeleteCustomPreset = { pendingDeletePreset = it },
+                            onRenderRemix = { viewModel.renderCurrentRemix() },
+                            onTogglePlay = { viewModel.togglePlayPause() },
+                            onToggleAb = { viewModel.toggleAbSource() },
+                            onSeek = { viewModel.seekToFraction(it) },
+                            onJumpSection = { viewModel.jumpToSection(it) },
+                            onAuditionKick = { viewModel.auditionKick(it) },
+                            onToggleCutControls = { viewModel.toggleCutControls() },
+                            onToggleMixControls = { viewModel.toggleMixControls() },
+                            onToggleProTweaks = { viewModel.toggleProTweaks() },
+                            onPlaceDrop1Here = { viewModel.placeDrop1AtPlayhead() },
+                            onPlaceDrop2Here = { viewModel.placeDrop2AtPlayhead() },
+                            onResetTimingAuto = { viewModel.resetTimingToAuto() },
+                            onScaleSourceBpm = { viewModel.scaleDetectedSourceBpm(it) },
+                            onUpdateParams = { viewModel.updateParams(it) },
+                            onExport = { viewModel.exportCurrentRemix(it) }
+                        )
+
+                        StudioTab.LIBRARY -> LibraryScreen(
+                            state = state,
+                            themeAccent = themeAccent,
+                            hasAudioPermission = hasAudioPermission,
+                            onRequestPermission = { permLauncher.launch(readPerm) },
+                            onRefreshLocal = {
+                                viewModel.refreshLocalLibrary()
+                                viewModel.refreshCachedPreviews()
+                            },
+                            onImportSaf = { audioPicker.launch(arrayOf("audio/*")) },
+                            onOpenLinkDialog = { showLinkDialog = true },
+                            onSelectTrack = { viewModel.loadTrack(it, autoRemixImmediately = true) },
+                            onRequestDeleteLocalTrack = { pendingDeleteLocalTrack = it },
+                            onSelectCachedPreview = { viewModel.loadCachedPreviewTrack(it) },
+                            onRequestDeleteCachedPreview = { pendingDeletePreview = it },
+                            onRequestClearAllPreviews = { confirmClearCache = true },
+                            onDeezerQueryChange = { viewModel.onDeezerQueryChange(it) },
+                            onSearchDeezer = { viewModel.searchDeezerNow() },
+                            onSelectDeezerTrack = { viewModel.loadDeezerPreviewTrack(it) },
+                            onDismissResolved = { viewModel.dismissResolvedLink() }
+                        )
+
+                        StudioTab.EXPORTS -> ExportsScreen(
+                            exports = state.exportedRemixes,
+                            onRefresh = { viewModel.refreshExports() },
+                            onPlayExport = { viewModel.playExportedFile(it) },
+                            onShareExport = { exp ->
+                                runCatching {
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = exp.format.mimeType
+                                        putExtra(Intent.EXTRA_STREAM, Uri.parse(exp.uriString))
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, "Partager ${exp.displayName}"))
+                                }.onFailure { err ->
+                                    viewModel.reportError("Partage impossible : ${err.message ?: "aucune application disponible"}")
+                                }
+                            },
+                            onRequestDeleteExport = { pendingDeleteExport = it },
+                            onRequestDeleteAllExports = { confirmDeleteAllExports = true }
+                        )
+                    }
                 }
             }
         }
@@ -359,6 +448,85 @@ fun ZaagForgeApp(viewModel: ZaagForgeViewModel) {
             }
         )
     }
+
+    pendingDeleteExport?.let { exp ->
+        ConfirmDeleteDialog(
+            title = "Supprimer ce remix exporté ?",
+            message = "« ${exp.displayName} » (${formatSizeMb(exp.sizeBytes)}) sera supprimé définitivement du dossier Music/ZaagForge/.",
+            confirmLabel = "SUPPRIMER",
+            onDismiss = { pendingDeleteExport = null },
+            onConfirm = {
+                pendingDeleteExport = null
+                viewModel.deleteExportedRemix(exp)
+            }
+        )
+    }
+
+    if (confirmDeleteAllExports) {
+        ConfirmDeleteDialog(
+            title = "Supprimer tous les exports ?",
+            message = "Les ${state.exportedRemixes.size} remix présents dans Music/ZaagForge/ seront supprimés définitivement.",
+            confirmLabel = "TOUT SUPPRIMER",
+            onDismiss = { confirmDeleteAllExports = false },
+            onConfirm = {
+                confirmDeleteAllExports = false
+                viewModel.deleteAllExportedRemixes()
+            }
+        )
+    }
+
+    pendingDeleteLocalTrack?.let { track ->
+        val locInfo = track.relativePath.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+        ConfirmDeleteDialog(
+            title = "Supprimer ce titre téléchargé ?",
+            message = "« ${track.title} »$locInfo sera supprimé du stockage de ton téléphone.",
+            confirmLabel = "SUPPRIMER",
+            onDismiss = { pendingDeleteLocalTrack = null },
+            onConfirm = {
+                pendingDeleteLocalTrack = null
+                viewModel.deleteLocalTrack(track)
+            }
+        )
+    }
+
+    pendingDeletePreview?.let { preview ->
+        ConfirmDeleteDialog(
+            title = "Supprimer cet aperçu Deezer ?",
+            message = "« ${preview.title} » (${formatSizeKbOrMb(preview.sizeBytes)}) sera retiré du cache local.",
+            confirmLabel = "SUPPRIMER",
+            onDismiss = { pendingDeletePreview = null },
+            onConfirm = {
+                pendingDeletePreview = null
+                viewModel.deleteCachedPreview(preview)
+            }
+        )
+    }
+
+    if (confirmClearCache) {
+        ConfirmDeleteDialog(
+            title = "Vider le cache des aperçus Deezer ?",
+            message = "Les ${state.cachedPreviews.size} aperçu(s) 30 s téléchargés en cache seront supprimés.",
+            confirmLabel = "VIDER LE CACHE",
+            onDismiss = { confirmClearCache = false },
+            onConfirm = {
+                confirmClearCache = false
+                viewModel.clearAllCachedPreviews()
+            }
+        )
+    }
+
+    pendingDeletePreset?.let { preset ->
+        ConfirmDeleteDialog(
+            title = "Supprimer ce preset perso ?",
+            message = "Le preset « ${preset.name} » sera supprimé.",
+            confirmLabel = "SUPPRIMER",
+            onDismiss = { pendingDeletePreset = null },
+            onConfirm = {
+                pendingDeletePreset = null
+                viewModel.deleteCustomPreset(preset.id)
+            }
+        )
+    }
 }
 
 @Composable
@@ -375,7 +543,7 @@ private fun StudioScreen(
     onOpenSavePresetDialog: () -> Unit,
     onSelectGenreFilter: (RemixGenreTheme?) -> Unit,
     onSelectPreset: (RemixPreset) -> Unit,
-    onDeleteCustomPreset: (String) -> Unit,
+    onRequestDeleteCustomPreset: (RemixPreset) -> Unit,
     onRenderRemix: () -> Unit,
     onTogglePlay: () -> Unit,
     onToggleAb: () -> Unit,
@@ -407,7 +575,7 @@ private fun StudioScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "ZAAGFORGE // v4 MAINSTAGE",
+                    text = "ZAAGFORGE // v4.1 MAINSTAGE",
                     style = MaterialTheme.typography.headlineMedium,
                     color = CrispWhite
                 )
@@ -426,18 +594,12 @@ private fun StudioScreen(
             }
         }
 
-        state.errorBanner?.let { err ->
-            BannerCard(text = err, accent = HazardRed)
-        }
-        state.lastExportNotice?.let { notice ->
-            BannerCard(text = notice, accent = MeterGreen)
-        }
-
         // Deck Telemetry + Interactive Waveform + A/B Transport
         RackCard(borderColor = themeAccent.copy(alpha = 0.45f)) {
             val track = state.loadedTrack
             val analysis = state.analysis
             val remix = state.remixResult
+            val hasTrackLoaded = analysis != null
             val activeDuration = if (isRemixActive && remix != null) remix.durationSec else (analysis?.durationSec ?: 0f)
 
             Row(
@@ -454,7 +616,7 @@ private fun StudioScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${track?.artist ?: "Importe un MP3"} · ${formatSec(progress * activeDuration)} / ${formatSec(activeDuration)}",
+                        text = "${track?.artist ?: "Importe un MP3 ou choisis dans BIBLIO"} · ${formatSec(progress * activeDuration)} / ${formatSec(activeDuration)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = SteelGray,
                         maxLines = 1,
@@ -563,6 +725,7 @@ private fun StudioScreen(
             ) {
                 OutlinedButton(
                     onClick = onTogglePlay,
+                    enabled = hasTrackLoaded,
                     shape = RoundedCornerShape(8.dp),
                     border = BorderStroke(1.dp, if (isPlaying) MeterGreen else RackBorder),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -571,20 +734,21 @@ private fun StudioScreen(
                     Icon(
                         imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                         contentDescription = null,
-                        tint = if (isPlaying) MeterGreen else CrispWhite,
+                        tint = if (isPlaying) MeterGreen else if (hasTrackLoaded) CrispWhite else SteelDim,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(5.dp))
                     Text(
                         text = if (isPlaying) "PAUSE" else "ÉCOUTER",
                         style = MaterialTheme.typography.labelLarge,
-                        color = CrispWhite
+                        color = if (hasTrackLoaded) CrispWhite else SteelDim
                     )
                 }
 
                 val btnContentColor = if (!state.hasPendingChanges && state.params.genreTheme == RemixGenreTheme.TECHNO_CLUB) RackObsidian else CrispWhite
                 Button(
                     onClick = onRenderRemix,
+                    enabled = hasTrackLoaded,
                     shape = RoundedCornerShape(8.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (state.hasPendingChanges) SignalOrange else themeAccent,
@@ -708,10 +872,10 @@ private fun StudioScreen(
                                     Text("${cp.params.genreTheme.shortLabel} · ${cp.params.targetBpm.roundToInt()} BPM", style = MaterialTheme.typography.labelSmall, color = cAccent)
                                 }
                                 IconButton(
-                                    onClick = { onDeleteCustomPreset(cp.id) },
+                                    onClick = { onRequestDeleteCustomPreset(cp) },
                                     modifier = Modifier.size(28.dp)
                                 ) {
-                                    Icon(Icons.Filled.Delete, contentDescription = "Supprimer", tint = SteelGray, modifier = Modifier.size(15.dp))
+                                    Icon(Icons.Filled.Delete, contentDescription = "Supprimer", tint = HazardRed.copy(alpha = 0.85f), modifier = Modifier.size(15.dp))
                                 }
                             }
                         }
@@ -1029,8 +1193,10 @@ private fun StudioScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    val hasAnalysis = analysis != null
                     Button(
                         onClick = onPlaceDrop1Here,
+                        enabled = hasAnalysis,
                         shape = RoundedCornerShape(7.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = HazardRed, contentColor = CrispWhite),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 9.dp),
@@ -1040,6 +1206,7 @@ private fun StudioScreen(
                     }
                     Button(
                         onClick = onPlaceDrop2Here,
+                        enabled = hasAnalysis,
                         shape = RoundedCornerShape(7.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = SignalOrange, contentColor = CrispWhite),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 9.dp),
@@ -1168,7 +1335,7 @@ private fun StudioScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("RACK D'ÉCOUTE ${KickType.entries.size} KICKS (DIRECT)", style = MaterialTheme.typography.labelLarge, color = PeakAmber)
-                Text("TAP POUR TESTER", style = MaterialTheme.typography.labelSmall, color = SteelGray)
+                Text("TAP = TEST / STOP", style = MaterialTheme.typography.labelSmall, color = SteelGray)
             }
             Spacer(Modifier.height(8.dp))
 
@@ -1449,6 +1616,8 @@ private fun SaveCustomPresetDialog(
                     onValueChange = { presetName = it.take(28) },
                     placeholder = { Text("Ex : Ma Hard Techno Perso") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { onSave(presetName) }),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = themeAccent,
                         unfocusedBorderColor = RackBorder,
@@ -1464,6 +1633,37 @@ private fun SaveCustomPresetDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = MeterGreen, contentColor = RackObsidian)
             ) {
                 Text("SAUVEGARDER", style = MaterialTheme.typography.labelMedium)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Annuler", color = SteelGray)
+            }
+        }
+    )
+}
+
+@Composable
+private fun ConfirmDeleteDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = RackCharcoal,
+        titleContentColor = CrispWhite,
+        textContentColor = SteelGray,
+        title = { Text(title, style = MaterialTheme.typography.titleMedium) },
+        text = { Text(message, style = MaterialTheme.typography.bodySmall) },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = HazardRed, contentColor = CrispWhite)
+            ) {
+                Text(confirmLabel, style = MaterialTheme.typography.labelMedium)
             }
         },
         dismissButton = {
@@ -1550,9 +1750,14 @@ private fun LibraryScreen(
     themeAccent: Color,
     hasAudioPermission: Boolean,
     onRequestPermission: () -> Unit,
+    onRefreshLocal: () -> Unit,
     onImportSaf: () -> Unit,
     onOpenLinkDialog: () -> Unit,
     onSelectTrack: (AudioTrackItem) -> Unit,
+    onRequestDeleteLocalTrack: (AudioTrackItem) -> Unit,
+    onSelectCachedPreview: (CachedDeezerPreview) -> Unit,
+    onRequestDeleteCachedPreview: (CachedDeezerPreview) -> Unit,
+    onRequestClearAllPreviews: () -> Unit,
     onDeezerQueryChange: (String) -> Unit,
     onSearchDeezer: () -> Unit,
     onSelectDeezerTrack: (DeezerSearchTrack) -> Unit,
@@ -1567,7 +1772,7 @@ private fun LibraryScreen(
             Text("BIBLIOTHÈQUE & STREAMING", style = MaterialTheme.typography.headlineMedium, color = CrispWhite)
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "Importe tes MP3/WAV/FLAC complets (jusqu'à 8 min sans OOM) ou teste via aperçu 30 s Deezer & liens Spotify / SoundCloud.",
+                text = "Importe ou supprime tes MP3/WAV/FLAC téléchargés (jusqu'à 8 min sans OOM), gère tes aperçus Deezer 30 s & liens Spotify / SoundCloud.",
                 style = MaterialTheme.typography.bodySmall,
                 color = SteelGray
             )
@@ -1616,6 +1821,10 @@ private fun LibraryScreen(
                         onDismissResolved()
                         onSelectDeezerTrack(dz)
                     },
+                    onImportManual = {
+                        onDismissResolved()
+                        onImportSaf()
+                    },
                     onDismiss = onDismissResolved
                 )
             }
@@ -1635,6 +1844,8 @@ private fun LibraryScreen(
                         onValueChange = onDeezerQueryChange,
                         placeholder = { Text("Artiste ou titre (ex. David Guetta, Ninho...)", style = MaterialTheme.typography.bodySmall) },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { onSearchDeezer() }),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = PeakAmber,
                             unfocusedBorderColor = RackBorder,
@@ -1686,6 +1897,57 @@ private fun LibraryScreen(
             }
         }
 
+        if (state.cachedPreviews.isNotEmpty()) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "APERÇUS DEEZER TÉLÉCHARGÉS (${state.cachedPreviews.size})",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = PeakAmber
+                    )
+                    TextButton(onClick = onRequestClearAllPreviews) {
+                        Text("VIDER CACHE", style = MaterialTheme.typography.labelSmall, color = HazardRed)
+                    }
+                }
+            }
+            items(state.cachedPreviews, key = { "cache_${it.id}" }) { preview ->
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = RackCharcoal,
+                    border = BorderStroke(1.dp, RackBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelectCachedPreview(preview) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Filled.AudioFile, contentDescription = null, tint = PeakAmber, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(preview.title, style = MaterialTheme.typography.titleSmall, color = CrispWhite, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                text = "${preview.artist} · ${formatSizeKbOrMb(preview.sizeBytes)} (hors-ligne)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SteelGray,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(onClick = { onRequestDeleteCachedPreview(preview) }) {
+                            Icon(Icons.Filled.Delete, contentDescription = "Supprimer aperçu", tint = HazardRed)
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Text("PISTES DÉMO INTÉGRÉES (TEST INSTANTANÉ)", style = MaterialTheme.typography.labelLarge, color = SignalOrange)
         }
@@ -1701,10 +1963,20 @@ private fun LibraryScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("MES MP3 / WAV / FLAC LOCAUX (${state.localTracks.size})", style = MaterialTheme.typography.labelLarge, color = CrispWhite)
-                if (!hasAudioPermission) {
-                    TextButton(onClick = onRequestPermission) {
-                        Text("AUTORISER", style = MaterialTheme.typography.labelSmall, color = HazardRed)
+                Text(
+                    text = "MES TITRES LOCAUX / TÉLÉCHARGÉS (${state.localTracks.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = CrispWhite,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (!hasAudioPermission) {
+                        TextButton(onClick = onRequestPermission) {
+                            Text("AUTORISER", style = MaterialTheme.typography.labelSmall, color = HazardRed)
+                        }
+                    }
+                    IconButton(onClick = onRefreshLocal, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Actualiser", tint = SignalOrange, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -1717,7 +1989,7 @@ private fun LibraryScreen(
                         text = if (hasAudioPermission) {
                             "Aucun fichier audio local détecté dans Music/ ou Download/. Utilise « IMPORTER MP3 » ci-dessus."
                         } else {
-                            "Autorise l'accès audio local pour lister automatiquement tous tes MP3, ou clique sur « IMPORTER MP3 »."
+                            "Autorise l'accès audio local pour lister et gérer automatiquement tous tes MP3 téléchargés, ou clique sur « IMPORTER MP3 »."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = SteelGray
@@ -1726,9 +1998,19 @@ private fun LibraryScreen(
             }
         } else {
             items(state.localTracks, key = { it.id }) { track ->
-                TrackRowCard(track = track, badge = formatDuration(track.durationMs), badgeColor = MeterGreen) {
-                    onSelectTrack(track)
-                }
+                val subParts = buildList {
+                    add(track.artist)
+                    if (track.relativePath.isNotBlank()) add(track.relativePath.trimEnd('/'))
+                    if (track.sizeBytes > 0L) add(formatSizeKbOrMb(track.sizeBytes))
+                }.joinToString(" · ")
+                TrackRowCard(
+                    track = track,
+                    subtitleOverride = subParts,
+                    badge = formatDuration(track.durationMs),
+                    badgeColor = MeterGreen,
+                    onDelete = { onRequestDeleteLocalTrack(track) },
+                    onClick = { onSelectTrack(track) }
+                )
             }
         }
     }
@@ -1739,7 +2021,9 @@ private fun ExportsScreen(
     exports: List<ExportedRemix>,
     onRefresh: () -> Unit,
     onPlayExport: (ExportedRemix) -> Unit,
-    onShareExport: (ExportedRemix) -> Unit
+    onShareExport: (ExportedRemix) -> Unit,
+    onRequestDeleteExport: (ExportedRemix) -> Unit,
+    onRequestDeleteAllExports: () -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1752,12 +2036,19 @@ private fun ExportsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text("EXPORTS ZAAGFORGE", style = MaterialTheme.typography.headlineMedium, color = CrispWhite)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("EXPORTS ZAAGFORGE (${exports.size})", style = MaterialTheme.typography.headlineMedium, color = CrispWhite)
                     Text("Dossier Music/ZaagForge/ · Synchro StrikeCam Arcade", style = MaterialTheme.typography.labelSmall, color = MeterGreen)
                 }
-                TextButton(onClick = onRefresh) {
-                    Text("ACTUALISER", style = MaterialTheme.typography.labelSmall, color = SignalOrange)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (exports.size > 1) {
+                        TextButton(onClick = onRequestDeleteAllExports) {
+                            Text("TOUT SUPPR.", style = MaterialTheme.typography.labelSmall, color = HazardRed)
+                        }
+                    }
+                    IconButton(onClick = onRefresh) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Actualiser", tint = SignalOrange)
+                    }
                 }
             }
         }
@@ -1781,7 +2072,7 @@ private fun ExportsScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        modifier = Modifier.padding(12.dp),
+                        modifier = Modifier.padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -1798,9 +2089,8 @@ private fun ExportsScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Spacer(Modifier.height(3.dp))
-                            val mb = exp.sizeBytes / (1024f * 1024f)
                             Text(
-                                text = "${exp.format.badge} · ${String.format(Locale.US, "%.1f Mo", mb)} · Prêt dans StrikeCam",
+                                text = "${exp.format.badge} · ${formatSizeMb(exp.sizeBytes)} · Prêt dans StrikeCam",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MeterGreen
                             )
@@ -1810,6 +2100,9 @@ private fun ExportsScreen(
                         }
                         IconButton(onClick = { onShareExport(exp) }) {
                             Icon(Icons.Filled.Share, contentDescription = "Partager", tint = SignalOrange)
+                        }
+                        IconButton(onClick = { onRequestDeleteExport(exp) }) {
+                            Icon(Icons.Filled.Delete, contentDescription = "Supprimer", tint = HazardRed)
                         }
                     }
                 }
@@ -1832,13 +2125,22 @@ private fun SectionWaveformView(
         shape = RoundedCornerShape(8.dp),
         color = RackObsidian,
         border = BorderStroke(1.dp, RackBorder),
-        modifier = modifier.pointerInput(Unit) {
-            detectTapGestures { offset ->
-                if (size.width > 0) {
-                    onSeek((offset.x / size.width.toFloat()).coerceIn(0f, 0.999f))
+        modifier = modifier
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    if (size.width > 0) {
+                        onSeek((offset.x / size.width.toFloat()).coerceIn(0f, 0.999f))
+                    }
                 }
             }
-        }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures { change, _ ->
+                    change.consume()
+                    if (size.width > 0) {
+                        onSeek((change.position.x / size.width.toFloat()).coerceIn(0f, 0.999f))
+                    }
+                }
+            }
     ) {
         Canvas(modifier = Modifier.fillMaxSize().padding(vertical = 6.dp, horizontal = 4.dp)) {
             val w = size.width
@@ -2031,6 +2333,7 @@ private fun ResolvedLinkCard(
     resolved: ResolvedStreamingTrack,
     onUseLocal: (AudioTrackItem) -> Unit,
     onUseDeezer: (DeezerSearchTrack) -> Unit,
+    onImportManual: () -> Unit,
     onDismiss: () -> Unit
 ) {
     Surface(
@@ -2069,6 +2372,21 @@ private fun ResolvedLinkCard(
                     Text("TESTER EN REMIX SUR APERÇU DEEZER 30 S", style = MaterialTheme.typography.labelMedium, color = PeakAmber)
                 }
             }
+            if (resolved.matchedLocalTrack == null && resolved.deezerFallback == null) {
+                Text(
+                    text = "Aucun MP3 local correspondant ni aperçu 30 s Deezer disponible pour ce titre.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SteelGray
+                )
+                OutlinedButton(
+                    onClick = onImportManual,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, SignalOrange),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("SÉLECTIONNER MON FICHIER MP3 / WAV", style = MaterialTheme.typography.labelMedium, color = SignalOrange)
+                }
+            }
         }
     }
 }
@@ -2097,6 +2415,8 @@ private fun PasteStreamingLinkDialog(
                     onValueChange = { linkText = it },
                     placeholder = { Text("https://open.spotify.com/track/...") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (linkText.isNotBlank()) onResolve(linkText) }),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = themeAccent,
                         unfocusedBorderColor = RackBorder,
@@ -2109,6 +2429,7 @@ private fun PasteStreamingLinkDialog(
         confirmButton = {
             Button(
                 onClick = { onResolve(linkText) },
+                enabled = linkText.isNotBlank(),
                 colors = ButtonDefaults.buttonColors(containerColor = SignalOrange, contentColor = CrispWhite)
             ) {
                 Text("RÉSOUDRE", style = MaterialTheme.typography.labelMedium)
@@ -2127,6 +2448,8 @@ private fun TrackRowCard(
     track: AudioTrackItem,
     badge: String,
     badgeColor: Color,
+    subtitleOverride: String? = null,
+    onDelete: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     Surface(
@@ -2138,7 +2461,12 @@ private fun TrackRowCard(
             .clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(12.dp),
+            modifier = Modifier.padding(
+                start = 12.dp,
+                top = 10.dp,
+                bottom = 10.dp,
+                end = if (onDelete != null) 4.dp else 12.dp
+            ),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -2146,11 +2474,16 @@ private fun TrackRowCard(
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(track.title, style = MaterialTheme.typography.titleSmall, color = CrispWhite, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(track.artist, style = MaterialTheme.typography.bodySmall, color = SteelGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(subtitleOverride ?: track.artist, style = MaterialTheme.typography.bodySmall, color = SteelGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Spacer(Modifier.width(8.dp))
             Surface(shape = RoundedCornerShape(5.dp), color = badgeColor.copy(alpha = 0.16f), border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.7f))) {
                 Text(badge, style = MaterialTheme.typography.labelSmall, color = badgeColor, modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp))
+            }
+            if (onDelete != null) {
+                IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Filled.Delete, contentDescription = "Supprimer", tint = HazardRed, modifier = Modifier.size(19.dp))
+                }
             }
         }
     }
@@ -2222,19 +2555,30 @@ private fun TelemetryCell(
 }
 
 @Composable
-private fun BannerCard(text: String, accent: Color) {
+private fun BannerCard(text: String, accent: Color, onDismiss: (() -> Unit)? = null) {
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = accent.copy(alpha = 0.14f),
         border = BorderStroke(1.dp, accent),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = CrispWhite,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-        )
+        Row(
+            modifier = Modifier.padding(start = 10.dp, top = 6.dp, bottom = 6.dp, end = if (onDismiss != null) 4.dp else 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall,
+                color = CrispWhite,
+                modifier = Modifier.weight(1f)
+            )
+            if (onDismiss != null) {
+                IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Filled.Close, contentDescription = "Fermer", tint = SteelGray, modifier = Modifier.size(15.dp))
+                }
+            }
+        }
     }
 }
 
@@ -2255,4 +2599,18 @@ private fun formatDuration(ms: Long): String {
 private fun formatSec(sec: Float): String {
     val total = sec.coerceAtLeast(0f).roundToInt()
     return String.format(Locale.US, "%d:%02d", total / 60, total % 60)
+}
+
+private fun formatSizeMb(bytes: Long): String {
+    val mb = bytes.coerceAtLeast(0L) / (1024f * 1024f)
+    return String.format(Locale.US, "%.1f Mo", mb)
+}
+
+private fun formatSizeKbOrMb(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    return if (safe >= 1024L * 1024L) {
+        String.format(Locale.US, "%.1f Mo", safe / (1024f * 1024f))
+    } else {
+        "${(safe / 1024L).coerceAtLeast(1L)} Ko"
+    }
 }

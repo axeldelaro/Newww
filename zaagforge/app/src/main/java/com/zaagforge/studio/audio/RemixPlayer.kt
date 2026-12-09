@@ -46,11 +46,17 @@ class RemixPlayer(
     @Volatile
     private var stopWorker: Boolean = false
 
+    @Volatile
+    private var flushRequested: Boolean = false
+
     private var playbackThread: Thread? = null
     private var audioTrack: AudioTrack? = null
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
+
+    private val _isAuditioning = MutableStateFlow(false)
+    val isAuditioning: StateFlow<Boolean> = _isAuditioning.asStateFlow()
 
     private val _progress = MutableStateFlow(0f)
     val progress: StateFlow<Float> = _progress.asStateFlow()
@@ -69,6 +75,7 @@ class RemixPlayer(
             _isRemixActive.value = playingRemix
             positionFraction = 0f
             _progress.value = 0f
+            flushRequested = true
         }
     }
 
@@ -78,6 +85,7 @@ class RemixPlayer(
             if (autoSwitchToRemix && remixTotalFrames > 0) {
                 playingRemix = true
                 _isRemixActive.value = true
+                flushRequested = true
             }
         }
     }
@@ -87,6 +95,7 @@ class RemixPlayer(
             if (remixTotalFrames <= 0 || originalTotalFrames <= 0) return
             playingRemix = !playingRemix
             _isRemixActive.value = playingRemix
+            flushRequested = true
         }
     }
 
@@ -96,6 +105,7 @@ class RemixPlayer(
             if (!useRemix && originalTotalFrames <= 0) return
             playingRemix = useRemix
             _isRemixActive.value = useRemix
+            flushRequested = true
         }
     }
 
@@ -103,13 +113,26 @@ class RemixPlayer(
         val clamped = frac.coerceIn(0f, 0.999f)
         positionFraction = clamped
         _progress.value = clamped
+        flushRequested = true
     }
 
     fun playAuditionLoop(stereoPcm: FloatArray) {
         if (stereoPcm.isEmpty()) return
         auditionPcm = stereoPcm
         auditionCursorFrame = 0
+        _isAuditioning.value = true
+        flushRequested = true
         ensureWorkerRunning()
+    }
+
+    fun stopAudition() {
+        auditionPcm = null
+        auditionCursorFrame = 0
+        _isAuditioning.value = false
+        flushRequested = true
+        if (!isPlayingFlag) {
+            _meter.value = MeterReading()
+        }
     }
 
     fun togglePlayPause() {
@@ -123,14 +146,19 @@ class RemixPlayer(
     fun play() {
         if (currentActiveFrameCount() <= 0) return
         auditionPcm = null
+        _isAuditioning.value = false
         isPlayingFlag = true
         _isPlaying.value = true
+        flushRequested = true
         ensureWorkerRunning()
     }
 
     fun pause() {
+        auditionPcm = null
+        _isAuditioning.value = false
         isPlayingFlag = false
         _isPlaying.value = false
+        flushRequested = true
         _meter.value = MeterReading()
     }
 
@@ -139,6 +167,7 @@ class RemixPlayer(
         isPlayingFlag = false
         auditionPcm = null
         _isPlaying.value = false
+        _isAuditioning.value = false
         runCatching { playbackThread?.join(250L) }
         playbackThread = null
         runCatching {
@@ -191,7 +220,35 @@ class RemixPlayer(
             .build()
 
         audioTrack = track
-        track.play()
+        var trackActive = false
+
+        fun ensureTrackPlaying() {
+            if (flushRequested) {
+                flushRequested = false
+                if (trackActive) {
+                    runCatching {
+                        track.pause()
+                        track.flush()
+                    }
+                    trackActive = false
+                }
+            }
+            if (!trackActive) {
+                track.play()
+                trackActive = true
+            }
+        }
+
+        fun ensureTrackPaused() {
+            flushRequested = false
+            if (trackActive) {
+                runCatching {
+                    track.pause()
+                    track.flush()
+                }
+                trackActive = false
+            }
+        }
 
         val chunkFrames = 1024
         val chunk = FloatArray(chunkFrames * 2)
@@ -207,9 +264,13 @@ class RemixPlayer(
                     val startFrame = auditionCursorFrame
                     if (startFrame >= totalAudFrames) {
                         auditionPcm = null
-                        if (!isPlayingFlag) _meter.value = MeterReading()
+                        _isAuditioning.value = false
+                        if (!isPlayingFlag) {
+                            _meter.value = MeterReading()
+                        }
                         continue
                     }
+                    ensureTrackPlaying()
                     val count = minOf(chunkFrames, totalAudFrames - startFrame)
                     System.arraycopy(aud, startFrame * 2, chunk, 0, count * 2)
                     auditionCursorFrame = startFrame + count
@@ -222,6 +283,7 @@ class RemixPlayer(
                 }
 
                 if (!isPlayingFlag) {
+                    ensureTrackPaused()
                     holdL *= 0.85f
                     holdR *= 0.85f
                     if (holdL < 0.01f && holdR < 0.01f) {
@@ -229,7 +291,7 @@ class RemixPlayer(
                             _meter.value = MeterReading()
                         }
                     }
-                    Thread.sleep(24L)
+                    Thread.sleep(20L)
                     continue
                 }
 
@@ -238,8 +300,11 @@ class RemixPlayer(
                 if (totalFrames <= 0) {
                     isPlayingFlag = false
                     _isPlaying.value = false
+                    ensureTrackPaused()
                     continue
                 }
+
+                ensureTrackPlaying()
 
                 val framePos = (positionFraction * totalFrames).toInt().coerceIn(0, totalFrames - 1)
                 val readFrames = NativeDspBridge.nativeSessionReadFloatChunk(useRemix, framePos, chunkFrames, chunk)
@@ -248,6 +313,7 @@ class RemixPlayer(
                     _progress.value = 0f
                     isPlayingFlag = false
                     _isPlaying.value = false
+                    ensureTrackPaused()
                     continue
                 }
 

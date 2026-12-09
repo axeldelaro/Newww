@@ -33,16 +33,16 @@ Ce dépôt contient **deux applications Android natives distinctes** (`Kotlin + 
 
 ---
 
-## 3. ZAAGFORGE (`zaagforge/` — v4.0.0 Mainstage Banger Pro)
+## 3. ZAAGFORGE (`zaagforge/` — v4.1.0 Mainstage Banger Pro)
 **Studio Automatique de Remix Mainstage — Hardtek Darktek/Maissouille / Vrai Frenchcore Dr. Peacock / Rebelion PVC-Zaag / Cosy Nightmare / UOK Piep / Hard Techno / Techno Normale / Gabber 909 — Moteur Multi-Cœurs C++20**
 
-- **Package** : `com.zaagforge.studio` (`arm64-v8a`, Android 10+, session audio native C++ zéro OOM jusqu'à 8 min, `361/361` assertions C++20 + `8/8` tests JVM)
+- **Package** : `com.zaagforge.studio` (`arm64-v8a`, Android 10+, session audio native C++ zéro OOM jusqu'à 8 min, `361/361` assertions C++20 + `11/11` tests JVM)
 - **Zéro « Brouillon » — Qualité Mainstage Festival Automatisée** :
   - **`CenterVocalIsolator` Anti-Brouillon en Drop** (curseur `ISOLATION VOIX EN DROP`) : isole la voix centrale, coupe jusqu'à `-10 dB` d'instruments stéréo latéraux et `-8,5 dB` de bas-médiums (`bassCut..680 Hz`) pendant les drops (zéro double-batterie ni bouillie sonore) tout en conservant l'Intro et les Breaks en stéréo pleine largeur.
   - **Suivi d'Accords Mesure par Mesure (`barRootOffsets`) & 7 Kicks Diatoniques en Cache** : analyse harmonique FFT rapide de la basse de votre MP3 pour que les kicks **Dr. Peacock / Sefa**, **Darktek / Maissouille** et **Cosy Nightmare** ainsi que les stabs rave Hardtek suivent exactement les vrais accords du morceau (zéro fausse note).
   - **Vraie Dynamique Festival (Respiration & Tension)** : **Pre-Drop Vocal Solo Breath** (coupure nette du build-up 1 à 1,5 temps avant le Drop 1 + `ReverseCrash` + voix sèche au 1er plan), **Beat-4 Kick-Cuts** avec réouverture automatique du sidechain réel sur l'enveloppe du kick, et transitions `ReverseCrash` + `SubImpact` sur chaque Kick-Switch.
 - **7 Vrais Thèmes Artistes, 16 Presets Têtes d'Affiche, 15 Kicks C++20 & Customisation Totale** : **Hardtek / Tribecore** (*Darktek*, *Maissouille*), **Vrai Frenchcore** (*Dr. Peacock / Sefa* kick 2-stage boisé + tail harmonique), **Overdose Rawstyle** (*Rebelion PVC-Zaag*, *Dual Damage*), **Uptempo Mainstage** (*Cosy Nightmare*, *Unicorn On Ketamine*, *Noiseflow*, *Dimitri K*, *GPF*), **Vrai Gabber 909** (*Angerfist*), **Hard Techno** (*Sara Landry*, *Klangkuenstler*) et **Techno Normale** (*Charlotte de Witte*, *999999999*), avec thèmes LED dynamiques et **sauvegarde de Presets Perso**.
-- **Moteur Multi-Cœurs Ultra-Turbo (< 2 s sur 4 min) & Vitesse Jamais Ralentie (`>= 1.00×`)** : décodage `MediaCodec` non-bloquant, rendu fusionné **L2-cache-hot jusqu'à 6 cœurs ARM64**, compensation `0,00 ms` de latence du limiter Lookahead `O(1)`, barre de progression live `0–100 %`, overlay anti-clic-à-travers + `ANNULER` instantané, et exports `M4A 256k` / `WAV 16-bit` vers `Music/ZaagForge/`.
+- **Gestion Complète des Titres, Exports & Cache (`v4.1.0`)** : suppression fiable sous **Android 10–15 Scoped Storage** (`MediaStore.createDeleteRequest`) des remixes exportés (`Music/ZaagForge/` + `TOUT SUPPR.`), des titres locaux téléchargés et des aperçus Deezer 30 s en cache (`VIDER CACHE`), lecture directe 1-tap depuis `EXPORTS`, scrub tactile par glisser-déposer sur la forme d'onde, ouverture/partage direct de fichiers `audio/*`, et exports `M4A 256k` / `WAV 16-bit` avec progression temps réel.
 
 ---
 
